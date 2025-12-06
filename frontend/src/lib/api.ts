@@ -437,27 +437,43 @@ export const getReports = async (): Promise<AIReport[]> => {
     },
   };
 
+   const extractMonthlyCost = (issueText: string): number => {
+    const match = issueText.match(/Current monthly cost:\s*\$?(\d+(\.\d+)?)/i);
+    return match ? parseFloat(match[1]) : 0;
+  };
+
   const result = Object.entries(data).map(([service, entry], index) => {
     const parsed = JSON.parse(entry.body);
+
+    const findings = parsed.findings || [];
+
+    // 👉 Sum of all “Current monthly cost” extracted from issue text
+    const totalCurrentSpend = findings.reduce((sum, f) => {
+      return sum + extractMonthlyCost(f.issue);
+    }, 0);
+
+    // 👉 Sum of all potential savings
+    const totalMonthlySavings = findings.reduce((sum, f) => {
+      return sum + (f.potential_savings || 0);
+    }, 0);
 
     return {
       id: index + 1,
       analysis_date: new Date().toISOString(),
-      total_current_spend: parsed.total_cost_analyzed || 0,
-      total_monthly_savings: parsed.potential_savings || 0,
-      optimization_count: parsed.findings?.length || 0,
+      total_current_spend: totalCurrentSpend,
+      total_monthly_savings: totalMonthlySavings,
+      optimization_count: findings.length,
       executive_summary: parsed.summary || "",
-      recommendations: parsed.findings?.map((f, idx) => ({
+      recommendations: findings.map((f, idx) => ({
         id: idx + 1,
         justification_status: f.justification,
         issue: f.issue,
         recommendation: f.recommendation,
         savings: f.potential_savings
-      })) || []
+      }))
     };
   });
 
-  return result;
 }
 
 export const getReport = async (reportId: number): Promise<AIReport> => {
