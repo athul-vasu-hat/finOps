@@ -125,3 +125,28 @@ class EC2CPUUtilization(Base):
     timestamp = Column(DateTime(timezone=True), primary_key=True)
     value = Column(Float, nullable=False)
 
+
+class EBSWriteOps(Base):
+    __tablename__ = "ebs_write_ops"
+
+    id = Column(Integer, primary_key=True, index=True)
+    resource_id = Column(String(50), nullable=False, index=True)
+    instance_name = Column(String(100), nullable=False)
+    metric_name = Column(String(50), nullable=False)
+    timestamp = Column(DateTime, nullable=False, index=True)
+    value = Column(Float, nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class EBSReadOps(Base):
+    __tablename__ = "ebs_read_ops"
+
+    id = Column(Integer, primary_key=True, index=True)
+    resource_id = Column(String(50), nullable=False, index=True)
+    instance_name = Column(String(100), nullable=False)
+    metric_name = Column(String(50), nullable=False)
+    timestamp = Column(DateTime, nullable=False, index=True)
+    value = Column(Float, nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())

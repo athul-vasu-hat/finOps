@@ -4,7 +4,7 @@ from sqlalchemy import func
 from datetime import datetime, timedelta
 from typing import List, Optional
 from src.database import get_db
-from src.models import AwsCost, Metric, Resource, EC2CPUUtilization, AwsServiceTagCost
+from src.models import AwsCost, Metric, Resource, EC2CPUUtilization, AwsServiceTagCost ,EBSWriteOps , EBSReadOps
 from src.schemas import ServiceSummary, ServiceDetail, ResourceSchema, MetricSchema
 from src.aws_service import aws_service
 from dateutil.relativedelta import relativedelta
@@ -12,6 +12,8 @@ from datetime import date
 import boto3
 import json 
 import google.generativeai as genai
+from fastapi.responses import JSONResponse
+import re
 from sqlalchemy.orm import Session
 
 from src.config import GEMINI_API_KEY
@@ -205,7 +207,6 @@ def sync_service_metrics(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-
 def get_instance_type(instance_id, region="us-east-1"):
     try:
         ec2 = boto3.client("ec2", region_name=region)
@@ -215,14 +216,132 @@ def get_instance_type(instance_id, region="us-east-1"):
         print(f"Error getting instance type for {instance_id}: {str(e)}")
         return None
 
+def get_volume_iops(volume_id, region="us-east-1"):
+    try:
+        ec2 = boto3.client("ec2", region_name=region)
+        response = ec2.describe_volumes(VolumeIds=[volume_id])
 
+        volume = response["Volumes"][0]
+        iops = volume.get("Iops")  # Returns None if not provisioned IOPS volume
+
+        return iops
+    except Exception as e:
+        print(f"Error getting IOPS for volume {volume_id}: {str(e)}")
+        return None
+
+def get_ebs_ops_recommendation(db):
+    first_day_prev_month = date.today().replace(day=1) - relativedelta(months=1)
+    first_day_this_month = date.today().replace(day=1)
+    query = (
+        db.query(
+            EBSReadOps.resource_id.label("volume_id"),
+            EBSReadOps.instance_name.label("instance_name"),
+            func.sum(EBSReadOps.value).label("read_ops"),
+            func.sum(EBSWriteOps.value).label("write_ops"),
+            (func.sum(EBSReadOps.value) + func.sum(EBSWriteOps.value)).label("total_iops")
+        )
+        .join(
+            EBSWriteOps,
+            (EBSReadOps.resource_id == EBSWriteOps.resource_id)
+        )
+        .filter(
+            EBSReadOps.timestamp >= first_day_prev_month,
+            EBSReadOps.timestamp < first_day_this_month,
+            EBSWriteOps.timestamp >= first_day_prev_month,
+            EBSWriteOps.timestamp < first_day_this_month
+        )
+        .group_by(
+            EBSReadOps.resource_id,
+            EBSReadOps.instance_name
+        )
+    )
+
+    rows = query.all()
+
+    # -----------------------------
+    # Add volume IOPS to results
+    # -----------------------------
+    result = []
+
+    print('rows', rows)
+
+    for r in rows:
+        volume_id = r.volume_id
+        # FIX 1: Changed variable name from get_volume_iops to volume_iops
+        volume_iops = get_volume_iops(volume_id)
+
+        result.append({
+            "volume_id": volume_id,
+            "instance_name": r.instance_name,
+            # FIX 2: Use the correct variable name
+            "volume_iops": volume_iops,
+            "total_iops": float(r.total_iops) if r.total_iops else 0.0,
+            # FIX 3: Remove avg_iops since it's not in the query
+            # "avg_iops": float(r.avg_iops) if r.avg_iops else 0.0,
+        })
+
+    # FIX 4: Return the result
+    return result
+
+def get_gemini_result(result):
+    system_prompt = f"""You are an expert AWS FinOps consultant specializing in cloud cost optimization. 
+    Your task is to analyze AWS EC2 cost and usage data, compare it with Instance cost and find if cost is justified
+    or analyse observed vs provisioned IOPS for EBS volumes, and provide actionable recommendations.
+    If cost is NOT justified, provide concrete steps to reduce cost
+
+    Always structure your response as valid JSON with the following format:
+    ```json
+    {{
+        "summary": "Executive summary of findings",
+        "total_cost_analyzed": 0.00,
+        "potential_savings": 0.00,
+        "savings_percentage": 0.00,
+        "findings": [
+            {{
+                "issue": "what the issue is - t3 large instance running at 8%",
+                "recommendation": "recommendation to solve",
+                "justification": "Not Justified or Partially Justified or Justified",
+                "potential_savings": 0.00
+            }},
+            {{
+                "issue": "t3 micro memory usage spike",
+                "recommendation": "upside memory",
+                "justification": "Not Justified or Partially Justified or Justified",
+                "potential_savings": 0.00
+            }}
+        ]
+    }}
+
+    AWS Usage data:
+    {result}
+    """
+
+    genai.configure(api_key=GEMINI_API_KEY)
+    client = genai.GenerativeModel('gemini-2.5-flash')    
+    response = client.generate_content(system_prompt)
+
+    # Extract pure JSON from AI output
+    raw_text = response.text
+    cleaned = re.sub(r"```json|```", "", raw_text).strip()
+
+    # Parse JSON safely
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        # fallback: return raw cleaned content (but still as JSON)
+        return JSONResponse(
+            content={"error": "AI returned invalid JSON", "raw": cleaned},
+            status_code=500
+        )
+
+    # Pretty JSON formatting before sending response
+    pretty_json = json.dumps(data, indent=4)
+    return pretty_json
 
 @router.get("/api/get-recommendation")
 def get_recommendation(
     db: Session = Depends(get_db)
 ):
-    
-
 
     first_day_prev_month = date.today().replace(day=1) - relativedelta(months=1)
     first_day_this_month = date.today().replace(day=1)
@@ -266,43 +385,24 @@ def get_recommendation(
         })
 
     print(result)
-    system_prompt = f"""You are an expert AWS FinOps consultant specializing in cloud cost optimization. 
-    Your task is to analyze AWS EC2 cost and usage data, compare it with Instance cost and find if cost is justified
-    If cost is NOT justified, provide concrete steps to reduce cost
+    ec2_result = get_gemini_result(result)
 
-    Always structure your response as valid JSON with the following format:
-    ```json
-    {{
-        "summary": "Executive summary of findings",
-        "total_cost_analyzed": 0.00,
-        "potential_savings": 0.00,
-        "savings_percentage": 0.00,
-        "findings": [
-            {{
-                "issue": "what the issue is - t3 large instance running at 8%",
-                "recommendation": "recommendation to solve",
-                "justification": "Not Justified or Partially Justified or Justified",
-                "potential_savings": 0.00
-            }},
-            {{
-                "issue": "t3 micro memory usage spike",
-                "recommendation": "upside memory",
-                "justification": "Not Justified or Partially Justified or Justified",
-                "potential_savings": 0.00
-            }}
-        ]
-    }}
+    # FIX 5: Changed variable name from 'results' to 'ebs_results'
+    ebs_results = get_ebs_ops_recommendation(db)
+    ebs_gemini_result = get_gemini_result(ebs_results)
+    # FIX 6: Fixed typo - was printing 'result' instead of 'ebs_results'
+    print('ebs', ebs_results)
 
-    AWS Usage data:
-    {result}
-    """
-
-  
-
-    genai.configure(api_key=GEMINI_API_KEY)
-    client = genai.GenerativeModel('gemini-2.5-flash')    
-    response = client.generate_content(system_prompt)
-    
-    ai_response = response.text
-    return ai_response
-
+    ec2_json = JSONResponse(
+        content=json.loads(ec2_result),
+        media_type="application/json"
+    )
+    # FIX 7: Use correct variable name
+    ebs_json = JSONResponse(
+        content=json.loads(ebs_gemini_result),
+        media_type="application/json"
+    )
+    return {
+        "ec2": ec2_json,
+        "ebs": ebs_json
+    }

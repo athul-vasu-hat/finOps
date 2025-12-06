@@ -642,7 +642,7 @@ INSERT INTO aws_service_tag_costs (id, activity_date, service_name, tag_key, tag
     (281, '2025-11-01', 'Amazon Virtual Private Cloud', 'Name', 'hat-academy-ip', 3.6),
     (282, '2025-11-01', 'Amazon Virtual Private Cloud', 'Name', 'skill-matrix', 3.6);
  
-INSERT INTO finops.aws_service_operation (id, activity_date, service_name, operation, cost) VALUES
+INSERT INTO aws_service_operation (id, activity_date, service_name, operation, cost) VALUES
     (1, '2025-06-01', 'EC2 - Other', 'CreateSnapshot', 8.3621),
     (2, '2025-06-01', 'EC2 - Other', 'CreateVolume-Gp2', 53.9833),
     (3, '2025-06-01', 'EC2 - Other', 'CreateVolume-Gp3', 70.4),
