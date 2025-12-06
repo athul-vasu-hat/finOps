@@ -4,9 +4,18 @@ from sqlalchemy import func
 from datetime import datetime, timedelta
 from typing import List, Optional
 from src.database import get_db
-from src.models import AwsCost, Metric, Resource
+from src.models import AwsCost, Metric, Resource, EC2CPUUtilization, AwsServiceTagCost
 from src.schemas import ServiceSummary, ServiceDetail, ResourceSchema, MetricSchema
 from src.aws_service import aws_service
+from dateutil.relativedelta import relativedelta
+from datetime import date
+import boto3
+import json 
+import google.generativeai as genai
+from sqlalchemy.orm import Session
+
+from src.config import GEMINI_API_KEY
+
 
 router = APIRouter()
 
@@ -195,3 +204,105 @@ def sync_service_metrics(
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def get_instance_type(instance_id, region="us-east-1"):
+    try:
+        ec2 = boto3.client("ec2", region_name=region)
+        response = ec2.describe_instances(InstanceIds=[instance_id])
+        return response["Reservations"][0]["Instances"][0]["InstanceType"]
+    except Exception as e:
+        print(f"Error getting instance type for {instance_id}: {str(e)}")
+        return None
+
+
+
+@router.get("/api/get-recommendation")
+def get_recommendation(
+    db: Session = Depends(get_db)
+):
+    
+
+
+    first_day_prev_month = date.today().replace(day=1) - relativedelta(months=1)
+    first_day_this_month = date.today().replace(day=1)
+
+    query = (
+        db.query(
+            EC2CPUUtilization.resource_id.label("instance_id"),
+            AwsServiceTagCost.tag_value.label("instance_name"),
+            func.max(AwsServiceTagCost.cost).label("total_cost"),
+            func.avg(EC2CPUUtilization.value).label("avg_cpu"),
+        )
+        .join(
+            AwsServiceTagCost,
+            AwsServiceTagCost.tag_value == EC2CPUUtilization.instance_name,
+        )
+        .filter(
+            AwsServiceTagCost.activity_date == first_day_prev_month,
+            EC2CPUUtilization.timestamp >= first_day_prev_month,
+            EC2CPUUtilization.timestamp < first_day_this_month,
+        )
+        .group_by(EC2CPUUtilization.resource_id, AwsServiceTagCost.tag_value)
+    )
+
+    rows = query.all()
+
+    # -----------------------------
+    # Add instance type to results
+    # -----------------------------
+    result = []
+
+    for r in rows:
+        instance_id = r.instance_id
+        instance_type = get_instance_type(instance_id)
+
+        result.append({
+            "instance_id": instance_id,
+            "instance_name": r.instance_name,
+            "instance_type": instance_type,
+            "total_cost": float(r.total_cost) if r.total_cost else 0.0,
+            "avg_cpu": float(r.avg_cpu) if r.avg_cpu else 0.0,
+        })
+
+    print(result)
+    system_prompt = f"""You are an expert AWS FinOps consultant specializing in cloud cost optimization. 
+    Your task is to analyze AWS EC2 cost and usage data, compare it with Instance cost and find if cost is justified
+    If cost is NOT justified, provide concrete steps to reduce cost
+
+    Always structure your response as valid JSON with the following format:
+    ```json
+    {{
+        "summary": "Executive summary of findings",
+        "total_cost_analyzed": 0.00,
+        "potential_savings": 0.00,
+        "savings_percentage": 0.00,
+        "findings": [
+            {{
+                "issue": "what the issue is - t3 large instance running at 8%",
+                "recommendation": "recommendation to solve",
+                "justification": "Not Justified or Partially Justified or Justified",
+                "potential_savings": 0.00
+            }},
+            {{
+                "issue": "t3 micro memory usage spike",
+                "recommendation": "upside memory",
+                "justification": "Not Justified or Partially Justified or Justified",
+                "potential_savings": 0.00
+            }}
+        ]
+    }}
+
+    AWS Usage data:
+    {result}
+    """
+
+  
+
+    genai.configure(api_key=GEMINI_API_KEY)
+    client = genai.GenerativeModel('gemini-2.5-flash')    
+    response = client.generate_content(system_prompt)
+    
+    ai_response = response.text
+    return ai_response
+
